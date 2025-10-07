@@ -1,0 +1,128 @@
+name: Build to APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Unzip project files
+        run: |
+          if [ -f "project.zip" ]; then
+            unzip project.zip -d .
+            rm project.zip
+          fi
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Cache Flutter dependencies
+        uses: actions/cache@v3
+        with:
+          path: /opt/hostedtoolcache/flutter
+          key: ${{ runner.os }}-flutter-3.24.0-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-flutter-3.24.0-
+
+      # كشف النوع
+      - name: Detect project type
+        id: detect
+        run: |
+          type="unknown"
+          if [ -f "pubspec.yaml" ]; then type="flutter"; fi
+          if [ -f "android/app/build.gradle" ] && [ -f "package.json" ]; then type="react-native"; fi
+          if [ -f "app/build/gradle" ] || [ -f "settings.gradle" ]; then type="android-gradle"; fi
+          if [ -f "ProjectSettings/ProjectSettings.asset" ]; then type="unity"; fi
+          if [ -f "project.godot" ]; then type="godot"; fi
+          echo "type=$type" >> $GITHUB_OUTPUT
+
+      # إعدادات حسب النوع
+      - name: Setup JDK
+        if: contains('android-gradle,react-native,flutter,godot,unity', steps.detect.outputs.type)
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        if: contains('android-gradle,react-native,flutter,godot,unity', steps.detect.outputs.type)
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Node
+        if: steps.detect.outputs.type == 'react-native'
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+
+      - name: Setup Flutter
+        if: steps.detect.outputs.type == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+
+      # ملاحظة: Unity/Godot يحتاجان إعدادات إضافية؛ جرّبهما على self-hosted لتقليل الأخطاء.
+
+      # البناء حسب النوع
+      - name: Build Android (Gradle)
+        if: steps.detect.outputs.type == 'android-gradle'
+        run: ./gradlew assembleRelease
+
+      - name: Build React Native (Android)
+        if: steps.detect.outputs.type == 'react-native'
+        run: |
+          yarn install --frozen-lockfile || npm ci
+          cd android && ./gradlew assembleRelease
+
+      - name: Build Flutter
+        if: steps.detect.outputs.type == 'flutter'
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Build Godot (Android)
+        if: steps.detect.outputs.type == 'godot'
+        run: |
+          godot --headless --version
+          # تأكد من إعداد export templates مسبقًا أو عبر cache
+          godot --headless --export-release Android build/app.apk
+
+      - name: Build Unity (Android)
+        if: steps.detect.outputs.type == 'unity'
+        run: |
+          echo "Run Unity build steps here (prefer self-hosted & game-ci)."
+          exit 1
+
+      # رفع الناتج كـ Artifact (يحاول المسارات الشائعة)
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: apk
+          path: |
+            app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/release/*.apk
+            build/app/outputs/flutter-apk/*.apk
+            build/*.apk
+          if-no-files-found: error
+
+      - name: Create Release and upload APK
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: |
+            app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/release/*.apk
+            build/app/outputs/flutter-apk/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
